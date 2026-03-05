@@ -1,0 +1,231 @@
+import os
+import fitz  # PyMuPDF
+import uuid
+import hashlib
+from typing import List, Dict
+import gradio as gr
+import chromadb
+from chromadb.config import Settings
+from sentence_transformers import SentenceTransformer, CrossEncoder
+from rank_bm25 import BM25Okapi
+from openai import OpenAI
+
+# Remove Hugging Face proxy environment variables (important for Spaces)
+os.environ.pop("HTTP_PROXY", None)
+os.environ.pop("HTTPS_PROXY", None)
+os.environ.pop("ALL_PROXY", None)
+
+# ========= CONFIGURATION =========
+EMBED_MODEL = "all-MiniLM-L6-v2"
+CROSS_ENCODER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+OPENAI_REPHRASE_MODEL = "gpt-4o-mini"
+OPENAI_ANSWER_MODEL = "gpt-4o"
+
+# ========= INITIALIZATION =========
+chroma_client = chromadb.PersistentClient(path="./chroma_store")
+collection = chroma_client.get_or_create_collection(name="pdf_docs")
+
+embedder = SentenceTransformer(EMBED_MODEL)
+reranker = CrossEncoder(CROSS_ENCODER_MODEL)
+
+api_key = os.getenv("openAPI")  # Set in Hugging Face Space secrets
+client = OpenAI(api_key=api_key)
+
+# Sparse retrieval (BM25)
+bm25_index = None
+bm25_chunks = []
+
+# ========= UTILITIES =========
+def compute_file_hash(file_path):
+    """Generate SHA256 hash of file for duplicate detection."""
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        hasher.update(f.read())
+    return hasher.hexdigest()
+
+def extract_text_chunks(pdf_path, source_id, chunk_size=300, overlap=50):
+    """Extract text from PDF into overlapping chunks."""
+    doc = fitz.open(pdf_path)
+    chunks, metadatas = [], []
+
+    for page_num, page in enumerate(doc, start=1):
+        text = page.get_text("text")
+        words = text.split()
+        i = 0
+        while i < len(words):
+            chunk_words = words[i:i + chunk_size]
+            chunk = " ".join(chunk_words).strip()
+            if chunk:
+                chunks.append(chunk)
+                metadatas.append({
+                    "page": page_num,
+                    "chunk_index": len(chunks) - 1,
+                    "source": source_id
+                })
+            i += chunk_size - overlap
+    return chunks, metadatas
+
+def embed_and_store(chunks: List[str], metadatas: List[Dict]):
+    """Embed text chunks and store them in ChromaDB."""
+    embeddings = embedder.encode(chunks, batch_size=32, show_progress_bar=False).tolist()
+    ids = [f"chunk_{uuid.uuid4()}" for _ in chunks]
+    collection.add(
+        documents=chunks,
+        metadatas=metadatas,
+        embeddings=embeddings,
+        ids=ids
+    )
+
+# ========= USER-ISOLATED STORAGE =========
+def clear_user_data(user_id):
+    """Delete all entries for a given user to enforce single active PDF."""
+    all_data = collection.get(where={"user_id": user_id})
+    if all_data and all_data.get("ids"):
+        collection.delete(ids=all_data["ids"])
+
+def upload_pdf(file, user_description="", user_id="default_user"):
+    """Upload and process PDF, isolating data per user."""
+    # Clear previous user data
+    clear_user_data(user_id)
+
+    # Handle file path (Gradio returns object with .name)
+    file_path = file.name if hasattr(file, "name") else file
+
+    # Create unique source
+    file_hash = compute_file_hash(file_path)
+    source_id = f"{os.path.basename(file_path)}__{file_hash[:8]}"
+
+    # Extract and embed
+    chunks, metadatas = extract_text_chunks(file_path, source_id)
+    for meta in metadatas:
+        meta["file_description"] = user_description.strip()
+        meta["user_id"] = user_id  # ensure isolation
+
+    embed_and_store(chunks, metadatas)
+    build_sparse_index(user_id)
+    return source_id
+
+# ========= SPARSE SEARCH (BM25) =========
+def build_sparse_index(user_id):
+    """Build BM25 index for sparse retrieval for this user only."""
+    global bm25_index, bm25_chunks
+    data = collection.get(where={"user_id": user_id}, include=["documents"])
+    bm25_chunks = data["documents"] or []
+    bm25_index = BM25Okapi([chunk.split() for chunk in bm25_chunks]) if bm25_chunks else None
+
+# ========= HYBRID SEARCH =========
+def hybrid_search(query: str, user_id: str, top_k: int = 20, alpha: float = 0.7):
+    """Combine dense and sparse search scores for hybrid retrieval."""
+    # Dense search
+    query_embedding = embedder.encode([query])[0].tolist()
+    dense_results = collection.query(
+        query_embeddings=[query_embedding],
+        n_results=top_k,
+        where={"user_id": user_id}
+    )
+
+    # Sparse search
+    sparse_scores = bm25_index.get_scores(query.split()) if bm25_index else []
+
+    # Combine scores
+    combined = []
+    for idx, doc in enumerate(dense_results["documents"][0]):
+        #sparse_score = sparse_scores[idx] if sparse_scores else 0
+        sparse_score = sparse_scores[idx] if sparse_scores is not None and len(sparse_scores) > 0 else 0
+
+        dense_score = dense_results["distances"][0][idx]
+        dense_sim = 1 - dense_score  # convert distance to similarity
+        score = alpha * dense_sim + (1 - alpha) * sparse_score
+        combined.append((score, doc, dense_results["metadatas"][0][idx]))
+
+    combined.sort(key=lambda x: x[0], reverse=True)
+    return combined[:top_k]
+
+# ========= RE-RANKING =========
+def rerank_chunks(query: str, retrieved):
+    """Re-rank retrieved chunks using cross-encoder."""
+    chunks = [doc for _, doc, _ in retrieved]
+    pairs = [[query, chunk] for chunk in chunks]
+    scores = reranker.predict(pairs)
+    ranked = sorted(zip(scores, retrieved), key=lambda x: x[0], reverse=True)
+    top_chunks = [chunk for _, (_, chunk, meta) in ranked[:5]]
+    top_meta = [meta for _, (_, _, meta) in ranked[:5]]
+    return top_chunks, top_meta
+
+# ========= QUERY PIPELINE =========
+def rephrase_question(user_question, file_description):
+    """Rephrase vague question for better search."""
+    messages = [
+        {"role": "system", "content": (
+            "Rewrite the user's vague question into a precise search query for a PDF. "
+            "Use the file description for additional context if relevant."
+        )},
+        {"role": "user", "content": f"Description: {file_description}\n\nQuestion: {user_question}"}
+    ]
+    response = client.chat.completions.create(
+        model=OPENAI_REPHRASE_MODEL,
+        messages=messages,
+        temperature=0
+    )
+    return response.choices[0].message.content.strip()
+
+def answer_query(user_query, file_description="", user_id="default_user"):
+    """Pipeline: rephrase -> retrieve -> rerank -> answer."""
+    refined_question = rephrase_question(user_query, file_description)
+
+    # Hybrid search
+    retrieved = hybrid_search(refined_question, user_id)
+    top_chunks, metadatas = rerank_chunks(refined_question, retrieved)
+
+    if not top_chunks:
+        return "No relevant information found."
+
+    context = "\n\n".join([f"[Page {m['page']}] {chunk}" for chunk, m in zip(top_chunks, metadatas)])
+    source_info = "\n".join([f"📄 Page {m['page']} — {m['source']}" for m in metadatas])
+
+    system_prompt = (
+        "You are a helpful assistant answering questions about a PDF. "
+        "Use ONLY the provided context. "
+        "If unsure or context is insufficient, respond: 'No relevant information mentioned in the uploaded file.' "
+        "Cite pages in your answer using (Page X)."
+    )
+
+    prompt = f"Context:\n{context}\n\nQuestion: {user_query}"
+
+    response = client.chat.completions.create(
+        model=OPENAI_ANSWER_MODEL,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt}
+        ],
+        temperature=0
+    )
+
+    answer = response.choices[0].message.content
+    return f"{answer}\n\n🔍 Sources:\n{source_info}"
+
+# ========= GRADIO UI =========
+SESSION_USER_ID = uuid.uuid4().hex  # unique per session
+
+def handle_all(file, description, question):
+    if file is None or not question.strip():
+        return "⚠️ Please upload a PDF and enter a question."
+    upload_pdf(file, description, user_id=SESSION_USER_ID)
+    return answer_query(question, description, user_id=SESSION_USER_ID) 
+
+with gr.Blocks() as demo:
+    gr.Markdown("## 📄 Ask Questions About Your PDF")
+
+    with gr.Row():
+        pdf_input = gr.File(label="📤 Upload PDF", file_types=[".pdf"], type="filepath") 
+        file_description = gr.Textbox(label="📝 Describe PDF (optional)", placeholder="e.g. Trip itinerary July 2025")
+
+    query_input = gr.Textbox(label="💬 Ask a Question", lines=1, placeholder="e.g. What is planned in Paris?")
+    ask_btn = gr.Button("Ask")
+    answer_output = gr.Textbox(label="📖 Answer", lines=12)
+
+    ask_btn.click(handle_all, inputs=[pdf_input, file_description, query_input], outputs=[answer_output])
+
+if __name__ == "__main__":
+    build_sparse_index(SESSION_USER_ID)
+    demo.launch()
